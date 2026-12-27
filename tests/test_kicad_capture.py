@@ -34,7 +34,7 @@ STACKUP = """
   )"""
 
 # KiCad 9's file format (9.0 is the oldest KiCad the capture supports, and
-# KiCad 10 reads it): the CI job runs the real kicad-cli test on both.
+# later KiCads read it): the CI job runs the real kicad-cli test on every series.
 PCB = """(kicad_pcb
   (version 20241229) (generator "pcbnew") (generator_version "9.0")
   (general (thickness 1.6))
@@ -156,18 +156,19 @@ REAL_SVG_TO_PNG = kc.svg_to_png
 @pytest.fixture(autouse=True)
 def readable_renders(monkeypatch):
     """The fake kicad-cli's SVGs say what was drawn; this stand-in for
-    PyMuPDF keeps that text in the "PNG", so tests can read it.
+    resvg-py keeps that text in the "PNG", so tests can read it.
     ``test_renders_are_png_at_the_requested_dpi`` runs the real one."""
-    monkeypatch.setattr(kc, "svg_to_png", lambda src, dst, dpi: dst.write_bytes(src.read_bytes()))
+    monkeypatch.setattr(kc, "svg_to_png", lambda src, dst, dpi, timeout=None: dst.write_bytes(src.read_bytes()))
 
 
 class FakeCli:
     """Writes what kicad-cli would for each command; records the commands."""
 
     def __init__(self, fail=None, sheets=("Demo Board", "Demo Board-Power"),
-                 version="10.0.9", report=None, options=KICAD10_OPTIONS):
+                 version="10.0.9", report=None, options=KICAD10_OPTIONS, multi_names=None):
         self.calls = []
         self.options = options    # what --help lists (KiCad 9: none of them)
+        self.multi_names = multi_names or {}    # layer -> its file's suffix in --mode-multi
         self.fail = fail
         self.sheets = sheets
         self.version = version
@@ -197,6 +198,14 @@ class FakeCli:
             # numbers here, as when KiCad renumbers repeated pages: KiCad's wins.
             for page, stem in zip((2, 1), self.sheets):
                 (out / f"{stem}.svg").write_text(SVG % f"{stem} Id: {page}/2", encoding="utf-8")
+        elif args[:3] == ["pcb", "export", "svg"] and "--mode-multi" in args:
+            # One file per layer, named as kicad-cli 9 and later name them
+            # ("<board>-F_Cu.svg"), each with the common layers.
+            common = args[args.index("--common-layers") + 1]
+            for layer in args[args.index("--layers") + 1].split(","):
+                stem = f"{Path(args[-1]).stem}-{self.multi_names.get(layer, layer.replace('.', '_'))}"
+                if stem:
+                    (out / f"{stem}.svg").write_text(SVG % f"{layer},{common}", encoding="utf-8")
         elif args[:3] == ["pcb", "export", "svg"]:
             out.write_text(SVG % args[args.index("--layers") + 1], encoding="utf-8")
         elif args[:2] == ["pcb", "render"]:
@@ -387,7 +396,7 @@ def test_capture_writes_the_fusion_contracts_and_png_renders(tmp_path):
 
 
 def test_renders_are_png_at_the_requested_dpi(tmp_path, monkeypatch):
-    """The real PyMuPDF: full-size PNGs at the Fusion capture's resolutions,
+    """The real resvg-py: full-size PNGs at the Fusion capture's resolutions,
     with previews, and no SVG left anywhere."""
     pytest.importorskip("PIL.Image")
     from PIL import Image
@@ -396,9 +405,9 @@ def test_renders_are_png_at_the_requested_dpi(tmp_path, monkeypatch):
                       "--sch-dpi", "144", "--brd-dpi", "288")
     assert rc == 0
     with Image.open(out / "Demo Board-img-sch-p1.png") as im:
-        assert im.size == (400, 200)        # the fake SVG is 200 x 100 px = 2.78 in wide
+        assert im.size == (300, 150)        # the fake SVG is 200 x 100 px, CSS's 96 to the inch
     with Image.open(out / "Demo Board-img-cu-L1-F_Cu.png") as im:
-        assert im.size == (800, 400)
+        assert im.size == (600, 300)
     previews = sorted(p.name for p in (out / "preview").iterdir())
     assert "Demo Board-img-sch-p1.png" in previews and "Demo Board-img-3d-top.png" in previews
     assert not list(out.rglob("*.svg"))
@@ -410,11 +419,43 @@ def test_a_render_that_cant_be_rasterized_stops_the_capture(tmp_path, monkeypatc
     class Broken(FakeCli):
         def __call__(self, cmd, **kw):
             res = super().__call__(cmd, **kw)
-            if cmd[1:4] == ["pcb", "export", "svg"] and "-o" in cmd:
+            if cmd[1:4] == ["pcb", "export", "svg"] and "--mode-single" in cmd:
                 Path(cmd[cmd.index("-o") + 1]).write_text("not an svg")
             return res
     rc, _ = capture(tmp_path, make_project(tmp_path / "proj"), Broken())
     assert rc == 2 and "could not turn" in capsys.readouterr().err
+
+
+def test_a_missing_renderer_says_how_to_install_it(tmp_path, monkeypatch):
+    """Not the dpi hint: no dpi would help."""
+    monkeypatch.setattr(kc, "_RESVG", "import thomsonlint_no_such_module")
+    src = tmp_path / "a.svg"
+    src.write_text(SVG % "x", encoding="utf-8")
+    with pytest.raises(kc.CaptureError, match="pip install -r requirements.txt") as exc:
+        REAL_SVG_TO_PNG(src, tmp_path / "a.png", 100)
+    assert "--sch-dpi" not in str(exc.value) and not (tmp_path / "a.png").exists()
+
+
+def test_the_renderer_imports_from_this_pythons_path(tmp_path, monkeypatch):
+    """-I drops the user's site-packages, where pip puts resvg-py outside a
+    venv: the child gets this process's import path instead."""
+    extra = tmp_path / "user-site"
+    extra.mkdir()
+    (extra / "resvg_py.py").write_text(
+        "def svg_to_bytes(**kw):\n    return b'from the parent path'\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(extra))
+    src = tmp_path / "a.svg"
+    src.write_text(SVG % "x", encoding="utf-8")
+    REAL_SVG_TO_PNG(src, tmp_path / "a.png", 100)
+    assert (tmp_path / "a.png").read_bytes() == b"from the parent path"
+
+
+def test_a_render_that_takes_too_long_stops_the_capture(tmp_path):
+    """The capture's --timeout bounds the renderer too, as it does kicad-cli."""
+    src = tmp_path / "a.svg"
+    src.write_text(SVG % "x", encoding="utf-8")
+    with pytest.raises(kc.CaptureError, match="took more than .* --timeout"):
+        REAL_SVG_TO_PNG(src, tmp_path / "a.png", 100, timeout=0.001)
 
 
 def test_a_second_capture_keeps_the_first_and_replaces_its_files(tmp_path):
@@ -511,7 +552,12 @@ def test_the_drc_and_copper_renders_refill_zones_in_memory(tmp_path, capsys):
     drc = next(c for c in fake.calls if c[:2] == ["pcb", "drc"] and "-o" in c)
     assert "--refill-zones" in drc and "--save-board" not in drc
     svgs = [c for c in fake.calls if c[:3] == ["pcb", "export", "svg"] and "-o" in c]
-    assert svgs and all("--check-zones" in c for c in svgs)
+    copper = [c for c in svgs if c[c.index("--layers") + 1].split(",")[0].endswith(".Cu")]
+    silk = [c for c in svgs if "Silkscreen" in c[c.index("--layers") + 1]]
+    # One call for all the copper, so the zones are filled once; the
+    # silkscreen draws no copper, so it doesn't refill.
+    assert len(copper) == 1 and "--mode-multi" in copper[0] and "--check-zones" in copper[0]
+    assert len(silk) == 2 and not any("--check-zones" in c for c in silk)
     assert json.loads((out / "Demo Board-thomson-export-drc.json").read_text())["zones_refilled"]
     assert "no --refill-zones" not in capsys.readouterr().err
 
@@ -554,6 +600,53 @@ def test_zones_are_not_asked_about_when_nothing_uses_them(tmp_path, capsys):
                     verb="brd")
     assert rc == 0 and not any(c[-1] == "--help" for c in fake.calls)
     assert "no --refill-zones" not in capsys.readouterr().err
+
+
+def test_plot_file_names_follow_kicad():
+    """kicad-cli's --mode-multi names (KiCad's demos, KiCad 10.0.9): the
+    designer's layer name if there is one, else the canonical one, with what a
+    file name can't hold made "_"."""
+    board = Path("vme-wren.kicad_pcb")
+    assert kc.plot_file_stem(board, "Top Layer") == "vme-wren-Top Layer"
+    assert kc.plot_file_stem(board, "F.Cu") == "vme-wren-F_Cu"
+    assert kc.plot_file_stem(board, " a/b:c*d%e ") == "vme-wren-a_b_c_d_e"
+
+
+def test_copper_layers_kicad_named_differently_are_drawn_alone(tmp_path, capsys):
+    """A layer whose file isn't where the naming puts it is drawn on its own,
+    with the refill, instead of being lost; the others still come from one call."""
+    fake = FakeCli(multi_names={"B.Cu": "Bottom (renamed)"})
+    rc, out = capture(tmp_path, make_project(tmp_path / "proj"), fake)
+    assert rc == 0 and "drawing it alone" in capsys.readouterr().err
+    single = [c for c in fake.calls if c[:3] == ["pcb", "export", "svg"] and "--mode-single" in c
+              and c[c.index("--layers") + 1].split(",")[0].endswith(".Cu")]
+    assert len(single) == 1 and "B.Cu,Edge.Cuts" in single[0] and "--check-zones" in single[0]
+    assert "F.Cu,Edge.Cuts" in (out / "Demo Board-img-cu-L1-F_Cu.png").read_text()
+    assert "B.Cu,Edge.Cuts" in (out / "Demo Board-img-cu-L2-B_Cu.png").read_text()
+
+
+def test_layer_names_differing_only_in_case_are_drawn_alone(tmp_path):
+    """On Windows and macOS "GND" and "gnd" are one file, the second layer's
+    drawing over the first's: both are drawn on their own."""
+    fake = FakeCli(multi_names={"F.Cu": "GND", "B.Cu": "gnd"})
+    rc, out = capture(tmp_path, make_project(tmp_path / "proj"), fake)
+    assert rc == 0
+    single = [c[c.index("--layers") + 1] for c in fake.calls
+              if c[:3] == ["pcb", "export", "svg"] and "--mode-single" in c]
+    assert "F.Cu,Edge.Cuts" in single and "B.Cu,Edge.Cuts" in single
+    assert "B.Cu,Edge.Cuts" in (out / "Demo Board-img-cu-L2-B_Cu.png").read_text()
+
+
+def test_user_layer_names_reach_the_multi_layer_export(tmp_path):
+    """The designer's names come from the stack export, as kicad-cli uses them."""
+    pro = make_project(tmp_path / "proj")
+    pcb = pro.with_suffix(".kicad_pcb")
+    pcb.write_text(pcb.read_text().replace('(0 "F.Cu" signal)', '(0 "F.Cu" signal "Top Layer")'))
+    fake = FakeCli(multi_names={"F.Cu": "Top Layer"})
+    rc, out = capture(tmp_path, pro, fake)
+    assert rc == 0
+    assert not [c for c in fake.calls if "--mode-single" in c and "F.Cu,Edge.Cuts" in c]
+    assert "F.Cu,Edge.Cuts" in (out / "Demo Board-img-cu-L1-F_Cu.png").read_text()
 
 
 def test_silkscreen_views_leave_out_the_drill_holes():
@@ -632,6 +725,8 @@ def test_printed_page_numbers_need_not_run_from_one(tmp_path):
     for stem, page in (("P", "1"), ("P-B", "10"), ("P-A", "3")):
         (tmp_path / f"{stem}.svg").write_text(SVG % f"Id: {page}/3")
     class Cli:
+        timeout = kc.DEFAULT_TIMEOUT_S
+
         def run(self, *args, what):
             out = Path(args[args.index("-o") + 1])
             for f in tmp_path.glob("*.svg"):
@@ -896,9 +991,13 @@ def _real_cli():
 
 @pytest.mark.kicad_cli
 @pytest.mark.skipif(_real_cli() is None, reason="kicad-cli not installed")
-def test_capture_with_the_real_kicad_cli(tmp_path):
+def test_capture_with_the_real_kicad_cli(tmp_path, capsys):
     import hashlib
     pro = make_project(tmp_path / "proj")
+    # A designer's layer name with a character a file name can't hold, so
+    # every KiCad in CI (the nightly too) checks plot_file_stem's naming.
+    pcb = pro.with_suffix(".kicad_pcb")
+    pcb.write_text(pcb.read_text().replace('(2 "B.Cu" signal)', '(2 "B.Cu" signal "Bottom.Layer")'))
     def hashes():
         return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in pro.parent.iterdir() if p.is_file()}
@@ -907,6 +1006,9 @@ def test_capture_with_the_real_kicad_cli(tmp_path):
                           "--brd-dpi", "300"])
     args.exports_root = str(tmp_path / "exports")
     assert kc.run(args) == 0
+    # Each copper layer came from the one multi-layer call: a fallback would
+    # bring back one board load and zone refill per layer.
+    assert "drawing it alone" not in capsys.readouterr().err
     out = Path(args._resolved_out)
     for suffix in ("thomson-export-sch.json", "thomson-export-erc.json",
                    "thomson-export-brd.json", "thomson-export-stack.json",

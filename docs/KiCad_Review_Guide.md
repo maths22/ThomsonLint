@@ -2,8 +2,8 @@
 
 ## Prerequisites
 
-- Python 3.10+ with `requirements.txt` installed (PyMuPDF turns kicad-cli's drawings into PNG; Pillow makes the preview images)
-- KiCad 9.0 or 10.0 installed, for its `kicad-cli` (the capture finds it on PATH, in `/Applications/KiCad/KiCad.app/Contents/MacOS/` or `C:\Program Files\KiCad\<version>\bin\`, or through `KICAD_CLI` / `--kicad-cli`)
+- Python 3.10+ with `requirements.txt` installed (resvg-py turns kicad-cli's drawings into PNG; Pillow makes the preview images)
+- KiCad 9.0 or later installed, for its `kicad-cli` (the capture finds it on PATH, in `/Applications/KiCad/KiCad.app/Contents/MacOS/` or `C:\Program Files\KiCad\<version>\bin\`, or through `KICAD_CLI` / `--kicad-cli`)
 - The project's files (`.kicad_pro`, `.kicad_sch`, `.kicad_pcb`), **saved**: `kicad-cli` reads what is on disk, not what is open in KiCad
 
 Without KiCad installed, `tools/kicad-export.py` still writes the schematic and board JSON (see [Without KiCad](#without-kicad-kicad-exportpy)).
@@ -39,7 +39,7 @@ writes to `exports/<project>/` (the project's name with everything but letters, 
 | `<project>-img-3d-top.png`, `-3d-bottom.png` | 3D views (`kicad-cli pcb render`) |
 | `preview/<name>.png` | a reviewer-sized copy of every render (findings cite the full-size file) |
 
-Everything is made in a temporary folder first, so a failed capture leaves the previous run as it was. Nothing is written to the project: the board is never saved. Where `kicad-cli` can (KiCad 10), the DRC and the copper renders refill the zones first, in memory (`--refill-zones`, `--check-zones`), so a track added since the last refill shows as it will be poured, not as a clearance error against the old fill. A `kicad-cli` without those options (KiCad 9) can't; the capture then says so, the DRC export has `zones_refilled: false`, and the zones are as last saved: refill them in KiCad (B) and save before capturing. (Like KiCad itself, `kicad-cli` writes a `<project>.kicad_prl` of view settings when the project has none.)
+Everything is made in a temporary folder first, so a failed capture leaves the previous run as it was. Nothing is written to the project: the board is never saved. Where `kicad-cli` can (KiCad 10 or later), the DRC and the copper renders refill the zones first, in memory (`--refill-zones`, `--check-zones`), so a track added since the last refill shows as it will be poured, not as a clearance error against the old fill. The copper layers are drawn in one `kicad-cli` call, so the zones are filled once, not once per layer. A `kicad-cli` without those options (KiCad 9) can't; the capture then says so, the DRC export has `zones_refilled: false`, and the zones are as last saved: refill them in KiCad (B) and save before capturing. (Like KiCad itself, `kicad-cli` writes a `<project>.kicad_prl` of view settings when the project has none.)
 
 Renders use KiCad's built-in colour theme, not the one set in your editor, so every capture looks alike.
 

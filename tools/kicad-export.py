@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export KiCad 9 / 10 schematic and board data for ThomsonLint AI design review.
+"""Export KiCad 9 or later schematic and board data for ThomsonLint AI design review.
 
 Produces JSON files equivalent to the Fusion Electronics ULP export, but by
 parsing KiCad S-expression files directly. No KiCad installation required.
@@ -1760,7 +1760,7 @@ def build_exports(pro_path, log=sys.stderr, sch_nets=None):
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Export KiCad 9 / 10 project data for ThomsonLint AI design review.')
+        description='Export KiCad 9 or later project data for ThomsonLint AI design review.')
     parser.add_argument('project_path', help='Path to .kicad_pro file')
     parser.add_argument('--output', '-o', default=None,
                         help='Output directory (default: exports/<project>/ in this repo)')

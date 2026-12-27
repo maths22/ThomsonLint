@@ -18,7 +18,7 @@ cd ThomsonLint
    ```
    One command per editor produces the JSON connectivity export, layer stackup JSON (board only), and high-resolution image renders. To customise output paths or DPI, run the three underlying ULPs ([fusion-electronics-export.ulp](./tools/fusion-electronics-export.ulp), [fusion-electronics-stackup.ulp](./tools/fusion-electronics-stackup.ulp), and [fusion-electronics-images.ulp](./tools/fusion-electronics-images.ulp)) directly — see [Reading from Fusion Electronics](#reading-from-fusion-electronics).
 
-**KiCad 9 / 10:**
+**KiCad 9 or later:**
 
 > With KiCad installed, Claude Code captures the project itself (exports, a fresh ERC and DRC, the stackup with copper weights, schematic, layer and 3D renders) through `kicad-cli`: type `/design-review path/to/MyProject.kicad_pro`. See [Step 1 (Alternative)](#step-1-alternative-export-design-data-from-kicad-9--10).
 
@@ -39,8 +39,8 @@ cd ThomsonLint
 The tools run natively wherever Fusion runs — **Windows** (PowerShell) and **macOS** — with the same commands on both. No WSL is needed (see [Running under WSL2](#running-under-wsl2-legacy) if you still use it).
 
 - **Python 3.10+**
-- **KiCad 9 or 10** for KiCad reviews — its `kicad-cli` is found on PATH, in the standard install folder, or through `KICAD_CLI`
-- **jsonschema** (validation and report generation), **Pillow** (preview images) and **PyMuPDF** (KiCad renders) — install into a virtual environment from the repo root:
+- **KiCad 9 or later** for KiCad reviews — its `kicad-cli` is found on PATH, in the standard install folder, or through `KICAD_CLI`
+- **jsonschema** (validation and report generation), **Pillow** (preview images) and **resvg-py** (KiCad renders) — install into a virtual environment from the repo root:
   ```powershell
   # Windows (PowerShell)
   py -m venv .venv
@@ -111,7 +111,7 @@ The repository is organized as follows:
 -   [examples/examples.json](./examples/examples.json): A set of example hardware design scenarios for training and testing.
 -   [docs/REVIEWER_INSTRUCTIONS.md](./docs/REVIEWER_INSTRUCTIONS.md): The single source of truth for how a review is conducted; consumed by both Claude Code and the bundled web-AI workflow.
 -   [docs/AI_Hardware_Design_Review_KnowledgeBase.md](./docs/AI_Hardware_Design_Review_KnowledgeBase.md): A detailed, human-readable knowledge base.
--   [docs/KiCad_Review_Guide.md](./docs/KiCad_Review_Guide.md): Usage guide for the KiCad 9 / 10 export workflow.
+-   [docs/KiCad_Review_Guide.md](./docs/KiCad_Review_Guide.md): Usage guide for the KiCad 9 or later export workflow.
 -   [docs/Multi_Agent_Reasoning_Spec.md](./docs/Multi_Agent_Reasoning_Spec.md): A specification for a conceptual multi-agent reasoning architecture.
 -   [tests/ontology_schema.json](./tests/ontology_schema.json): A JSON schema for validating [ontology.json](./ontology/ontology.json).
 -   [tests/examples_schema.json](./tests/examples_schema.json): A JSON schema for validating [examples.json](./examples/examples.json).
@@ -122,8 +122,8 @@ The repository is organized as follows:
 -   [tools/fusion-electronics-export.ulp](./tools/fusion-electronics-export.ulp): ULP that exports schematic and board connectivity/placement to JSON. Run from each editor.
 -   [tools/fusion-electronics-stackup.ulp](./tools/fusion-electronics-stackup.ulp): ULP that exports the layer stack (copper ordering, used-vs-unused layers) to JSON. Run from the board editor.
 -   [tools/fusion-electronics-images.ulp](./tools/fusion-electronics-images.ulp): ULP that renders the schematic sheets and per-layer board images as high-resolution PNGs (300 DPI schematic / 1200 DPI board defaults). Run from each editor.
--   [tools/kicad_capture.py](./tools/kicad_capture.py): KiCad 9 / 10 capture through `kicad-cli`: the same exports, ERC / DRC, stackup (copper weight from the board's own stackup), renders and run history as the Fusion capture.
--   [tools/kicad-export.py](./tools/kicad-export.py): Standalone Python script (no KiCad install needed) that writes the schematic and board JSON of a KiCad 9 / 10 project; `kicad_capture.py` uses its parser.
+-   [tools/kicad_capture.py](./tools/kicad_capture.py): KiCad 9 or later capture through `kicad-cli`: the same exports, ERC / DRC, stackup (copper weight from the board's own stackup), renders and run history as the Fusion capture.
+-   [tools/kicad-export.py](./tools/kicad-export.py): Standalone Python script (no KiCad install needed) that writes the schematic and board JSON of a KiCad 9 or later project; `kicad_capture.py` uses its parser.
 -   [tools/yt-transcript.py](./tools/yt-transcript.py): Pulls a YouTube video transcript (via yt-dlp) with creator metadata in the header, as raw material for knowledge-base additions. See the `add-kb-content` skill ([.claude/skills/add-kb-content/SKILL.md](./.claude/skills/add-kb-content/SKILL.md)), "Ingesting YouTube Content" — KB additions derived from a video must credit the creator (their homepage info feeds the `**Source:**` line).
 -   [tools/validate_findings.py](./tools/validate_findings.py): Coverage validator — schema-checks the findings JSON, lists every input in the design's folder, and every shared datasheet for a part it places, not cited in any `evidence[].source`, flags missing required fields, and rejects issues about a datasheet file or claiming a fuse rating or part number is missing when the part's attributes hold it. Mandatory gate before generating the HTML report.
 -   [tools/gen_report.py](./tools/gen_report.py): Generates the self-contained HTML review report from findings JSON; embeds image evidence as inline thumbnails.
@@ -132,7 +132,7 @@ The repository is organized as follows:
 -   [tools/run_review.py](./tools/run_review.py): Non-interactive review pipeline.
 -   [validate_json.py](./validate_json.py): A Python script for validating the JSON files against their schemas; exits non-zero if any file fails.
 -   [tools/gen_context.py](./tools/gen_context.py): Generates the review instructions file ([gen_context.sh](./gen_context.sh) is the original bash version; both produce identical output).
--   [requirements.txt](./requirements.txt): Python dependencies (`jsonschema`).
+-   [requirements.txt](./requirements.txt): Python dependencies (`jsonschema`, `Pillow`, `resvg-py`).
 -   [review_instructions.txt](./review_instructions.txt): Pre-generated file containing the complete knowledge base and AI instructions. Ready to use immediately.
 
 ## 5. Running a Review
@@ -271,7 +271,7 @@ Claude Code is the tested driver for this framework. It reads the exported desig
 
 - Claude Code CLI installed and authenticated - check by running `claude auth status`.
 - ThomsonLint repository cloned locally
-- Design exported from Fusion Electronics or KiCad 9 / 10 — or, for live capture, the design simply **open in Fusion** with the bridge configured (see [Reading from Fusion Electronics](#reading-from-fusion-electronics) below), or a KiCad project with KiCad installed
+- Design exported from Fusion Electronics or KiCad 9 or later — or, for live capture, the design simply **open in Fusion** with the bridge configured (see [Reading from Fusion Electronics](#reading-from-fusion-electronics) below), or a KiCad project with KiCad installed
 
 ### Reading from Fusion Electronics
 
@@ -360,7 +360,7 @@ RUN fusion-electronics-stackup.ulp                # layer stack JSON
 RUN fusion-electronics-images.ulp                 # PNG renders (run last — it terminates the chain)
 ```
 
-### Step 1 (Alternative): Export Design Data from KiCad 9 / 10
+### Step 1 (Alternative): Export Design Data from KiCad 9 or later
 
 If your design is in KiCad 9 or KiCad 10, `/design-review path/to/MyProject.kicad_pro` captures it before the review. To capture it yourself:
 

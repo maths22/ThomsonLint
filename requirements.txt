@@ -5,7 +5,7 @@ jsonschema
 Pillow
 # tools/kicad_capture.py: turns kicad-cli's SVG drawings into the PNG renders
 # (the reviewer can look at a PNG; an SVG reaches it as XML text). Required.
-pymupdf
+resvg-py>=0.6
 # Everything else (fusion_bridge, kicad-export, gen_context, run_review) is
 # standard library only; kicad_capture.py also needs KiCad's kicad-cli.
 # Development: the tests in tests/ also need pytest (pip install pytest); some

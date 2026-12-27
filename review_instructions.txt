@@ -76,7 +76,7 @@ Notes:
 
 ---
 
-## Step 0 — KiCad Capture (when the design is a KiCad 9 / 10 project)
+## Step 0 — KiCad Capture (when the design is a KiCad 9 or later project)
 
 Use this instead of the Fusion capture when the user names a KiCad project (a `.kicad_pro` file, or the folder holding one) or the environment variable `THOMSONLINT_KICAD_PROJECT` is set (check it with `python -c "import os; print(os.environ.get('THOMSONLINT_KICAD_PROJECT', ''))"`). `THOMSONLINT_NO_CAPTURE=1` skips it, as it skips the Fusion capture. **Always capture before reviewing**, even if the export folder already holds exports. Do not contact Fusion.
 
@@ -88,7 +88,7 @@ Use this instead of the Fusion capture when the user names a KiCad project (a `.
 
     For a **schematic** review add `--no-board`. Leave out the path when `THOMSONLINT_KICAD_PROJECT` is set. **Tell the user which project you are reviewing.**
 
-    It needs `kicad-cli` (KiCad 9 or 10), found on PATH, in the standard install folder, or through `KICAD_CLI` / `--kicad-cli`. **A non-zero exit means nothing was captured: stop** and tell the user what it printed (usually that `kicad-cli` was not found); do not review the exports already in the folder. It reads the project's **saved** files and changes nothing in the project. **If it notes that KiCad has the project open, tell the user** that edits not saved in KiCad are not in this review, and continue.
+    It needs `kicad-cli` (KiCad 9 or later), found on PATH, in the standard install folder, or through `KICAD_CLI` / `--kicad-cli`. **A non-zero exit means nothing was captured: stop** and tell the user what it printed (usually that `kicad-cli` was not found); do not review the exports already in the folder. It reads the project's **saved** files and changes nothing in the project. **If it notes that KiCad has the project open, tell the user** that edits not saved in KiCad are not in this review, and continue.
 
     It writes the same exports as the Fusion capture to `exports/<project>/`, with the same `history/` and `preview/`: `-thomson-export-sch.json`, `-thomson-export-brd.json`, `-thomson-export-stack.json` (the board's own physical stackup: `copper_stack[].copper_oz`, `copper_oz_nominal` — the weight a fab sells, e.g. 0.5 for 0.43 — `thickness_mm` and `copper_oz_source` per copper layer, the dielectrics with material, thickness and εr, the finish, and the project's minimum design rules), and `-thomson-export-erc.json` / `-thomson-export-drc.json` from a fresh `kicad-cli` ERC and DRC (the DRC with schematic parity; items excluded in KiCad have `state: "approved"`, airwires `type: "airwire"`, parity problems `type: "consistency"`). **If it warns about unexcluded ERC or DRC items, tell the user the counts and continue; do not stop or ask.**
 

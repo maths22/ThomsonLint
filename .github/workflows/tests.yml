@@ -38,16 +38,124 @@ jobs:
         # Keep tmp_path on the checkout drive for the validator's relative paths.
         run: python -m pytest -q -rsx --basetemp="${{ runner.temp }}/pytest" tests
 
-  # The real kicad-cli, on every KiCad version the capture supports
-  # (kicad_capture.MIN_KICAD_MAJOR up to the newest release). Add a series
-  # when KiCad releases one (ppa:kicad/kicad-<series>-releases).
+  # Which KiCad series the kicad job tests, from Launchpad, so a new release
+  # is tested, and required, without anyone editing this file: every
+  # ppa:kicad/kicad-<N>.<M>-releases from kicad_capture.MIN_KICAD_MAJOR up. A
+  # series is required once a final build of it was ever published (not only
+  # release candidates, betas ...); until then it is tested but may fail
+  # ("optional"), as is the dev nightly (ppa:kicad/kicad-dev-nightly). The kicad
+  # job runs on this job's Ubuntu (the one runs-on below), and a released series
+  # that isn't built for it fails this job: move the runner then.
+  kicad-series:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.series.outputs.matrix }}
+      runner: ${{ steps.series.outputs.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+      - id: series
+        run: |
+          arch="$(dpkg --print-architecture)"
+          runner="ubuntu-$(lsb_release -rs)"; if [ "$arch" = arm64 ]; then runner="$runner-arm"; fi
+          python - "$(lsb_release -cs)" "$runner" "$arch" <<'EOF'
+          import ast, json, os, re, sys, time, urllib.parse, urllib.request
+
+          # Read, not imported: this job installs nothing, and the module's
+          # imports may one day need what it doesn't have.
+          tree = ast.parse(open("tools/kicad_capture.py", encoding="utf-8").read())
+          MIN_KICAD_MAJOR = next((
+              ast.literal_eval(n.value) for n in tree.body
+              if (isinstance(n, ast.Assign) and any(getattr(x, "id", None) == "MIN_KICAD_MAJOR"
+                                                    for x in n.targets))
+              or (isinstance(n, ast.AnnAssign) and getattr(n.target, "id", None) == "MIN_KICAD_MAJOR"
+                  and n.value is not None)), None)
+          if not isinstance(MIN_KICAD_MAJOR, int):
+              sys.exit("no MIN_KICAD_MAJOR = <number> in tools/kicad_capture.py")
+
+          API = "https://api.launchpad.net/1.0"
+          ubuntu, runner, arch = sys.argv[1], sys.argv[2], sys.argv[3]
+          # "10.0.9~ubuntu24.04.1" and "9.0.0-1~ubuntu24.04.1" (a Debian revision,
+          # as 9.0.0 to 9.0.4 were) are releases; "11.0.0~rc1~ubuntu24.04.1" isn't.
+          FINAL = re.compile(r"\d+(\.\d+)*(-\d+)?~ubuntu")
+
+          def get(url):
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(url, timeout=60) as r:
+                          return json.load(r)
+                  except OSError as exc:
+                      if attempt == 2:
+                          raise
+                      print(f"Launchpad: {exc}; trying again")
+                      time.sleep(10 * (attempt + 1))
+
+          def entries(url):
+              while url:
+                  page = get(url)
+                  yield from page["entries"]
+                  url = page.get("next_collection_link")
+
+          def builds(ppa, arch_series=None):
+              """(version, Ubuntu series, status) of every kicad the PPA has
+              published, superseded ones too."""
+              q = {"ws.op": "getPublishedBinaries", "binary_name": "kicad",
+                   "exact_match": "true", "ws.size": "300"}
+              if arch_series:
+                  q["distro_arch_series"] = f"{API}/ubuntu/{arch_series}"
+              url = f"{API}/~kicad/+archive/ubuntu/{ppa}?{urllib.parse.urlencode(q)}"
+              return [(e["binary_package_version"], e["distro_arch_series_link"].split("/")[-2],
+                       e["status"]) for e in entries(url) if e["status"] != "Deleted"]
+
+          include, wrong_ubuntu = [], []
+          for name in (e["name"] for e in entries(f"{API}/~kicad/ppas")):
+              m = re.fullmatch(r"kicad-(\d+)\.(\d+)-releases", name)
+              if not m or int(m.group(1)) < MIN_KICAD_MAJOR:
+                  continue
+              series = f"{m.group(1)}.{m.group(2)}"
+              here = builds(name, f"{ubuntu}/{arch}")
+              current = [v for v, _, status in here if status == "Published"]
+              if not current:
+                  released = sorted({u for v, u, _ in builds(name) if FINAL.match(v)})
+                  if released:
+                      wrong_ubuntu.append(f"KiCad {series} is released for Ubuntu "
+                                          f"{', '.join(released)}, not {ubuntu}")
+                  else:
+                      print(f"{name}: nothing for Ubuntu {ubuntu}, and no release yet")
+                  continue
+              optional = not any(FINAL.match(v) for v, _, _ in here)
+              print(f"{name}: {current[0]}{' (no release yet: optional)' if optional else ''}")
+              include.append({"kicad": series, "ppa": f"ppa:kicad/{name}",
+                              "package": "kicad", "optional": optional})
+          if wrong_ubuntu:
+              sys.exit("; ".join(wrong_ubuntu) + f". Move the kicad-series job's runs-on "
+                       f"(now {runner}) to an Ubuntu they are all built for.")
+          include.sort(key=lambda e: tuple(int(x) for x in e["kicad"].split(".")))
+          if not any(not e["optional"] for e in include):
+              sys.exit(f"no KiCad release from {MIN_KICAD_MAJOR} up for Ubuntu {ubuntu} on Launchpad")
+          include.append({"kicad": "nightly", "ppa": "ppa:kicad/kicad-dev-nightly",
+                          "package": "kicad-nightly", "optional": True})
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"matrix={json.dumps({'include': include})}\n")
+              f.write(f"runner={runner}\n")
+          EOF
+
+  # The real kicad-cli, on every KiCad series the capture supports (above).
   kicad:
+    name: kicad ${{ matrix.kicad }}
+    needs: kicad-series
     strategy:
       fail-fast: false
-      matrix:
-        kicad: ["9.0", "10.0"]
-    runs-on: ubuntu-24.04
+      matrix: ${{ fromJSON(needs.kicad-series.outputs.matrix) }}
+    # The Ubuntu the series were checked for.
+    runs-on: ${{ needs.kicad-series.outputs.runner }}
     timeout-minutes: 20
+    # A release candidate or a nightly can be broken for reasons of its own:
+    # its failure shows, without failing the run.
+    continue-on-error: ${{ matrix.optional }}
     env:
       # All dependencies are installed, so all tests must pass.
       THOMSONLINT_REQUIRE_TOOLS: "1"
@@ -59,15 +167,22 @@ jobs:
           python-version: "3.10"
       - name: Install KiCad ${{ matrix.kicad }}
         # kicad-cli only: the libraries, docs and demos are just "recommended".
+        # The nightly installs beside a release, so its kicad-cli need not be
+        # the one on PATH: the package's own file list says where it is.
         run: |
-          sudo add-apt-repository -y "ppa:kicad/kicad-${{ matrix.kicad }}-releases"
+          sudo add-apt-repository -y "${{ matrix.ppa }}"
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends kicad
+          sudo apt-get install -y --no-install-recommends "${{ matrix.package }}"
+          cli="$(dpkg -L "${{ matrix.package }}" | grep -E '/bin/kicad-cli[^/]*$' | while read -r f; do if [ -x "$f" ]; then echo "$f"; fi; done | head -n 1)"
+          if [ -z "$cli" ]; then echo "no kicad-cli in ${{ matrix.package }}:"; dpkg -L "${{ matrix.package }}" | grep -i cli; exit 1; fi
+          echo "KICAD_CLI=$cli" >> "$GITHUB_ENV"
       - name: Check the KiCad version
         run: |
-          version="$(kicad-cli version)"
-          echo "kicad-cli $version"
-          case "$version" in "${{ matrix.kicad }}".*) ;; *) echo "expected KiCad ${{ matrix.kicad }}"; exit 1 ;; esac
+          version="$("$KICAD_CLI" version)"
+          echo "kicad-cli $version ($KICAD_CLI)"
+          if [ "${{ matrix.kicad }}" != nightly ]; then
+            case "$version" in "${{ matrix.kicad }}".*) ;; *) echo "expected KiCad ${{ matrix.kicad }}"; exit 1 ;; esac
+          fi
       - name: Install test dependencies
         run: python -m pip install -r requirements.txt pytest
       - name: Run the KiCad tests

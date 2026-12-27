@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ThomsonLint KiCad capture: everything a Fusion capture writes, for a KiCad 9 / 10 project.
+"""ThomsonLint KiCad capture: everything a Fusion capture writes, for a KiCad 9 or later project.
 
 Reads the project's saved files with ``tools/kicad-export.py``'s parser and
 drives ``kicad-cli`` for what only KiCad can do: a fresh ERC and DRC, the
@@ -21,9 +21,9 @@ with the same run history (``tools/run_history.py``):
     <name>-img-3d-top/bottom.png       3D renders (kicad-cli pcb render)
     preview/                           reviewer-sized PNGs of all of them
 
-kicad-cli draws the schematic and layers as SVG; PyMuPDF turns each into a PNG
+kicad-cli draws the schematic and layers as SVG; resvg-py turns each into a PNG
 at the Fusion capture's resolution, and the SVG is not kept. Where kicad-cli
-can (KiCad 10), the DRC and the copper renders refill the zones in memory
+can (KiCad 10 or later), the DRC and the copper renders refill the zones in memory
 first (``--refill-zones``, ``--check-zones``; the board is never saved), so they
 don't rest on fills saved before the last edit.
 
@@ -175,7 +175,7 @@ def find_kicad_cli(explicit: str | None = None) -> str:
         if hits:
             return hits[0]
     raise CaptureError(
-        "kicad-cli not found. Install KiCad 9 or 10, or point --kicad-cli or "
+        "kicad-cli not found. Install KiCad 9 or later, or point --kicad-cli or "
         f"{ENV_CLI} at it (macOS: /Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli; "
         r"Windows: C:\Program Files\KiCad\<version>\bin\kicad-cli.exe).")
 
@@ -843,20 +843,57 @@ def _hierarchy_order(sch: Path, svgs: list[Path]) -> list[Path]:
     return order + sorted(by_key.values(), key=lambda p: p.name)
 
 
-def svg_to_png(src: Path, dst: Path, dpi: int) -> None:
-    """A full-size PNG of one of kicad-cli's SVGs (PyMuPDF): the renders are
+# Run in a child Python: resvg allocates the whole image up front, and when a
+# board at a high dpi doesn't fit in memory the process is killed rather than
+# raising, which would take the capture down without a word. In a child, that
+# is a failed render like any other. CSS defines 96 px to the inch (a standard,
+# not a setting): kicad-cli sizes its SVGs in mm, and resvg-py's own default
+# (dpi 0) can't convert them.
+CSS_PX_PER_IN = 96
+_RESVG = f"""\
+import json, sys
+sys.path[:] = json.loads(sys.argv[4])
+import resvg_py
+src, dst, dpi = sys.argv[1], sys.argv[2], float(sys.argv[3])
+with open(src, encoding="utf-8") as f:
+    svg = f.read()
+png = resvg_py.svg_to_bytes(svg_string=svg, dpi={CSS_PX_PER_IN},
+                            zoom=dpi / {CSS_PX_PER_IN}, background="white")
+with open(dst, "wb") as f:
+    f.write(bytes(png))
+"""
+
+
+def svg_to_png(src: Path, dst: Path, dpi: int, timeout: float = DEFAULT_TIMEOUT_S) -> None:
+    """A full-size PNG of one of kicad-cli's SVGs (resvg-py): the renders are
     PNG, as Fusion's are, so the reviewer, the report and the previews handle
-    one kind of image. The SVG itself is not kept."""
-    import pymupdf      # requirements.txt; imported here so the JSON-only verbs don't need it
+    one kind of image. The SVG itself is not kept. ``timeout``: the capture's
+    ``--timeout``, as for kicad-cli (a render that swaps instead of failing)."""
+    fail = f"could not turn {src.name} into a PNG at {dpi} dpi"
     try:
-        # From memory: opened by path, PyMuPDF holds a broken file open for as
-        # long as the exception lives, and on Windows the temporary folder
-        # then can't be removed ("WinError 32" instead of this message).
-        with pymupdf.open(stream=src.read_bytes(), filetype="svg") as doc:
-            doc[0].get_pixmap(dpi=dpi, alpha=False).save(dst)
-    except Exception as exc:    # PyMuPDF raises its own types; MemoryError on a huge board
-        raise CaptureError(f"could not turn {src.name} into a PNG at {dpi} dpi: {exc}; "
-                           "try a lower --sch-dpi / --brd-dpi") from exc
+        # -I keeps the current folder's files from shadowing a module, but also
+        # drops the user's site-packages (where pip puts resvg-py outside a venv
+        # when it can't write the system's), so the child gets this process's
+        # import path instead, less the current folder. -X utf8: -I ignores
+        # PYTHONUTF8, and on Windows the child's error text would otherwise come
+        # in the ANSI code page.
+        path = [p for p in sys.path if p not in ("", ".")]
+        res = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", _RESVG,
+                              str(src), str(dst), str(dpi), json.dumps(path)],
+                             capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        dst.unlink(missing_ok=True)
+        raise CaptureError(f"{fail}: it took more than {timeout:g} s; try a lower "
+                           f"--sch-dpi / --brd-dpi, or raise --timeout or {ENV_TIMEOUT}") from exc
+    if res.returncode:
+        dst.unlink(missing_ok=True)
+        lines = res.stderr.strip().splitlines()
+        if "No module named" in res.stderr:
+            raise CaptureError(f"{fail}: {lines[-1]} (python: {sys.executable}). Activate the "
+                               "venv, or run: python -m pip install -r requirements.txt")
+        why = lines[-1] if lines else f"the renderer stopped (exit {res.returncode}: out of memory?)"
+        raise CaptureError(f"{fail}: {why}; try a lower --sch-dpi / --brd-dpi")
 
 
 def images_schematic(cli: KiCadCli, sch: Path, name: str, tmp: Path,
@@ -881,7 +918,7 @@ def images_schematic(cli: KiCadCli, sch: Path, name: str, tmp: Path,
     made = []
     for i, src in enumerate(order, 1):
         dst = tmp / f"{name}-img-sch-p{i}.png"
-        svg_to_png(src, dst, dpi)
+        svg_to_png(src, dst, dpi, cli.timeout)
         made.append(dst)
     return made
 
@@ -902,19 +939,68 @@ def board_plan(copper: list[str]) -> list[tuple[str, list[str], list[str]]]:
     return plan
 
 
+# What KiCad turns into "_" in a plot file's layer suffix
+# (PCB_PLOTTER::BuildPlotFileName: wxFileName's forbidden DOS characters, plus % and .;
+# the same in 9.0.0 and 10.0.0).
+_PLOT_NAME_BAD = '\\/:"<>|*?%.'
+
+def plot_file_stem(board: Path, layer: str) -> str:
+    """The name kicad-cli's ``--mode-multi`` gives a layer's file: the board's
+    file name, "-", and the layer's name as the board shows it (the designer's
+    own, "Top Layer", or the canonical one, "F.Cu"), trimmed, with the
+    characters a file name can't hold made "_" ("F_Cu")."""
+    suffix = layer.strip()
+    for c in _PLOT_NAME_BAD:
+        suffix = suffix.replace(c, "_")
+    return f"{board.stem}-{suffix}" if suffix else board.stem
+
+
 def images_board(cli: KiCadCli, pcb: Path, name: str, copper: list[str], tmp: Path,
                  render_size: tuple[int, int], dpi: int = BRD_DPI,
-                 refill: bool = False) -> list[Path]:
-    """``refill``: refill the zones in memory first (``--check-zones``)."""
+                 refill: bool = False, user_names: dict[str, str] | None = None) -> list[Path]:
+    """``refill``: refill the zones in memory first (``--check-zones``), for
+    the copper views only: the silkscreen draws no copper (its SVG is the same
+    either way, checked on KiCad 10.0.9). ``user_names``: the designer's names
+    for copper layers that have one, which kicad-cli names their files after.
+
+    The copper layers are drawn in one call (``--mode-multi``, with the outline
+    on each): each call loads the board and, with ``refill``, fills every zone
+    again, which took 30 s per layer on a 12-layer demo (``vme-wren``) and 31 s
+    for all twelve at once, with the same drawings. A layer whose file isn't
+    where kicad-cli's naming puts it, or that shares its name with another,
+    (also by case: one file on Windows and macOS) is drawn on its own instead."""
+    common = ["--page-size-mode", "2", "--exclude-drawing-sheet", "--theme", THEME]
+    zones = ["--check-zones"] if refill else []
+    plan = board_plan(copper)
+    drawn: dict[str, Path] = {}
+    if copper:
+        multi = tmp / "copper-svg"
+        multi.mkdir()
+        cli.run("pcb", "export", "svg", "--mode-multi", "--layers", ",".join(copper),
+                "--common-layers", "Edge.Cuts", *common, *zones,
+                "-o", str(multi), str(pcb), what="board SVG export of the copper layers")
+        stems = {layer: plot_file_stem(pcb, (user_names or {}).get(layer, layer))
+                 for layer in copper}
+        # By casefold: on Windows and macOS, "GND" and "gnd" are one file,
+        # the second layer's drawing over the first's.
+        keys = [s.casefold() for s in stems.values()]
+        for layer, stem in stems.items():
+            svg = multi / f"{stem}.svg"
+            if keys.count(stem.casefold()) == 1 and svg.is_file():
+                drawn[layer] = svg
+            else:
+                print(f"note: no file of its own for {layer} from kicad-cli's multi-layer "
+                      "export; drawing it alone", file=sys.stderr)
     made = []
-    for suffix, layers, extra in board_plan(copper):
+    for suffix, layers, extra in plan:
         dst = tmp / f"{name}{suffix}"
-        svg = dst.with_suffix(".svg")
-        cli.run("pcb", "export", "svg", "--mode-single", "--layers", ",".join(layers),
-                "--page-size-mode", "2", "--exclude-drawing-sheet", "--theme", THEME, *extra,
-                *(["--check-zones"] if refill else []),
-                "-o", str(svg), str(pcb), what=f"board SVG export of {', '.join(layers)}")
-        svg_to_png(svg, dst, dpi)
+        svg = drawn.get(layers[0]) if layers[0] in copper else None
+        if svg is None:
+            svg = dst.with_suffix(".svg")
+            cli.run("pcb", "export", "svg", "--mode-single", "--layers", ",".join(layers),
+                    *common, *extra, *(zones if layers[0] in copper else []),
+                    "-o", str(svg), str(pcb), what=f"board SVG export of {', '.join(layers)}")
+        svg_to_png(svg, dst, dpi, cli.timeout)
         svg.unlink()
         made.append(dst)
     for side, label in (("top", "top"), ("bottom", "bottom")):
@@ -1035,9 +1121,11 @@ def capture(args: argparse.Namespace, cli: KiCadCli) -> Path:
                 images += images_schematic(cli, sch, name, tmp, args.sch_dpi)
             if want_brd:
                 copper = [e["layer_name"] for e in stack["copper_stack"]]
+                users = {e["layer_name"]: e["user_name"] for e in stack["copper_stack"]
+                         if e.get("user_name")}
                 images += images_board(cli, pcb, name, copper, tmp,
                                        (args.render_width, args.render_height), args.brd_dpi,
-                                       refill=refill)
+                                       refill=refill, user_names=users)
 
         # Everything is made: now replace the previous run.
         writes = f"{name}-thomson-export-{'sch' if sch.is_file() else 'brd'}.json"
